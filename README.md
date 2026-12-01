@@ -137,62 +137,163 @@ der andere Client merkt davon nichts.
 Uhren als (Server, Alice, Bob). Die Werte stammen aus einem echten Testlauf: beide Spieler haben vorher schon gespielt,
 deshalb sind die Zähler nicht bei 0. Alice (X) hat X auf (0,0) und (0,1) und gewinnt mit `0 2`.
 
+Die Diagramme zeigen jede beteiligte Klasse: links Alice, in der Mitte Broker und Server, rechts Bob. Die Notizen
+zeigen, was in der Klasse passiert, und die Vektoruhr vorher -> nachher.
+
 **Ohne Verzögerung**
 ```mermaid
 sequenceDiagram
-    participant A as Client Alice
-    participant S as Server
-    participant B as Client Bob
-    Note over A: (14,9,9)
-    Note over S: (14,7,9)
-    Note over B: (14,7,10)
-    A->>S: makeMove(0,2), Stempel (14,10,9)
-    Note over A: senden: (14,9,9) -> (14,10,9)
-    Note over S: empfangen: (14,7,9) -> (15,10,9)<br/>Alice gewinnt
-    S->>A: onStateChanged "Gewinner: Alice", Stempel (16,10,9)
-    S->>B: dieselbe Nachricht über das Topic
-    Note over S: senden: (15,10,9) -> (16,10,9)
-    Note over A: empfangen: (14,10,9) -> (16,11,9)
-    Note over B: empfangen: (14,7,10) -> (16,10,11)
-    B->>S: reset, Stempel (16,10,12)
-    Note over B: senden: (16,10,11) -> (16,10,12)
-    Note over S: empfangen: (16,10,9) -> (17,10,12)<br/>neue Runde
-    S->>A: onStateChanged "neue Runde", Stempel (18,10,12)
-    S->>B: dieselbe Nachricht über das Topic
-    Note over S: senden: (17,10,12) -> (18,10,12)
-    Note over A: empfangen: (16,11,9) -> (18,12,12)
-    Note over B: empfangen: (16,10,12) -> (18,10,13)
+    box Client Alice
+    participant AC as GameClient
+    participant AS as GameServiceStub
+    participant AP as JmsPeer Alice
+    participant AL as ConsoleListener Alice
+    end
+    participant BR as Broker (ActiveMQ)
+    box Server
+    participant SP as JmsPeer Server
+    participant SK as GameServiceSkeleton
+    participant LC as LagCompensation
+    participant G as Game
+    participant LS as GameListenerStub (Topic)
+    end
+    box Client Bob
+    participant BS as GameServiceStub Bob
+    participant BP as JmsPeer Bob
+    participant BL as ConsoleListener Bob
+    end
+
+    Note over AP: Alice (14,9,9)
+    Note over SP: Server (14,7,9)
+    Note over BP: Bob (14,7,10)
+    AC->>AS: makeMove(new Move(me, 0, 2))
+    AS->>AP: send(requests, "makeMove", move, replyQueue, id, 0)
+    Note over AP: Move als JSON-Body<br/>tickForSend: (14,9,9) -> (14,10,9)
+    AP->>BR: TextMessage in Queue tictactoe.requests
+    AS-->>AC: kehrt sofort zurück (void)
+    BR->>SP: MessageListener -> receive(message)
+    Note over SP: clock.receive: (14,7,9) -> (15,10,9)<br/>new Call("makeMove", body, stamp, replyTo, id)
+    SP->>SK: invoke(call)
+    Note over SK: switch "makeMove": JSON -> Move
+    SK->>LC: makeMove(move, stamp)
+    Note over LC: synchronized(game)<br/>letzter Snapshot (13,7,9) <= (14,10,9)<br/>-> Alice kannte den Zustand
+    LC->>G: makeMove(move)
+    Note over G: Regeln ok, board.with(0, 2, X)<br/>winner() = X -> WON, fireState()
+    G->>LC: 1. onStateChanged: Snapshot (15,10,9)
+    Note over G: 2. ConsoleListener am Server zeigt an
+    G->>LS: 3. onStateChanged(state)
+    LS->>SP: send(topic, "onStateChanged", state)
+    Note over SP: tickForSend: (15,10,9) -> (16,10,9)
+    SP->>BR: TextMessage in Topic tictactoe.state
+    par an alle Abonnenten
+        BR->>AP: receive: (14,10,9) -> (16,11,9)
+        AP->>AL: GameListenerSkeleton -> onStateChanged
+        Note over AL: "Gewinner: Alice (X)"
+    and
+        BR->>BP: receive: (14,7,10) -> (16,10,11)
+        BP->>BL: GameListenerSkeleton -> onStateChanged
+        Note over BL: "Gewinner: Alice (X)"
+    end
+
+    Note over BS: Bob hat den Sieg gesehen und tippt "neu"
+    BS->>BP: reset() -> send(requests, "reset", null, replyQueue, id, 0)
+    Note over BP: tickForSend: (16,10,11) -> (16,10,12)
+    BP->>BR: TextMessage in Queue tictactoe.requests
+    BR->>SP: receive(message)
+    Note over SP: clock.receive: (16,10,9) -> (17,10,12)
+    SP->>SK: invoke(call "reset")
+    SK->>G: reset() (direkt, nicht über LagCompensation)
+    Note over G: newRound(), RUNNING, fireState()
+    G->>LC: onStateChanged: Snapshot (17,10,12)
+    G->>LS: onStateChanged(state)
+    LS->>SP: send(topic, "onStateChanged", state)
+    Note over SP: tickForSend: (17,10,12) -> (18,10,12)
+    SP->>BR: Topic tictactoe.state
+    par
+        BR->>AP: receive: (16,11,9) -> (18,12,12)
+        AP->>AL: "neue Runde"
+    and
+        BR->>BP: receive: (16,10,12) -> (18,10,13)
+        BP->>BL: "neue Runde"
+    end
 ```
 Alles ist kausal geordnet: Bob hat Alices Sieg gesehen (sein Stempel enthält Alice=10), bevor er `neu` schickt.
 
 **Mit Verzögerung (Alices Zug wird vom Broker 5 s zurückgehalten)**
 ```mermaid
 sequenceDiagram
-    participant A as Client Alice
-    participant S as Server
-    participant B as Client Bob
-    Note over A: (26,18,18)
-    Note over S: (26,16,18)
-    Note over B: (26,16,19)
-    Note over A: sendet makeMove(0,2) mit lag 5000, Stempel (26,19,18)<br/>senden: (26,18,18) -> (26,19,18)<br/>Broker hält die Nachricht 5 s zurück
-    B->>S: reset, Stempel (26,16,20)
-    Note over B: senden: (26,16,19) -> (26,16,20)
-    Note over S: empfangen: (26,16,18) -> (27,16,20)<br/>neue Runde
-    S->>A: onStateChanged "neue Runde", Stempel (28,16,20)
-    S->>B: dieselbe Nachricht über das Topic
-    Note over S: senden: (27,16,20) -> (28,16,20)
-    Note over A: empfangen: (26,19,18) -> (28,20,20)
-    Note over B: empfangen: (26,16,20) -> (28,16,21)
-    A-)S: makeMove(0,2) kommt 5 s verspätet an, Stempel (26,19,18)
-    Note over S: empfangen: (28,16,20) -> (29,19,20)
-    rect rgb(255,236,200)
-        Note over S: Stempel (26,19,18) || letzter Zustand (27,16,20)<br/>Alice kannte den Neustart nicht -> zurück auf (25,16,18),<br/>Neustart verworfen, Zug dort ausgeführt: Alice gewinnt
+    box Client Alice
+    participant AS as GameServiceStub Alice
+    participant AP as JmsPeer Alice
+    participant AL as ConsoleListener Alice
     end
-    S->>A: onStateChanged "Gewinner: Alice", Stempel (30,19,20)
-    S->>B: dieselbe Nachricht über das Topic
-    Note over S: senden: (29,19,20) -> (30,19,20)
-    Note over A: empfangen: (28,20,20) -> (30,21,20)
-    Note over B: empfangen: (28,16,21) -> (30,19,22)
+    participant BR as Broker (ActiveMQ)
+    box Server
+    participant SP as JmsPeer Server
+    participant SK as GameServiceSkeleton
+    participant LC as LagCompensation
+    participant G as Game
+    participant LS as GameListenerStub (Topic)
+    end
+    box Client Bob
+    participant BS as GameServiceStub Bob
+    participant BP as JmsPeer Bob
+    participant BL as ConsoleListener Bob
+    end
+
+    Note over AP: Alice (26,18,18)
+    Note over SP: Server (26,16,18)
+    Note over BP: Bob (26,16,19)
+    Note over AS: vorher "lag 5000" -> setLag(5000)
+    AS->>AP: send(requests, "makeMove", move 0 2, replyQueue, "Alice-7", 5000)
+    Note over AP: tickForSend: (26,18,18) -> (26,19,18)<br/>Property AMQ_SCHEDULED_DELAY = 5000
+    AP->>BR: TextMessage in Queue tictactoe.requests
+    Note over BR: hält Alices Nachricht 5 s fest (Scheduled)
+
+    BS->>BP: reset() -> send(requests, "reset", null, replyQueue, "Bob-8", 0)
+    Note over BP: tickForSend: (26,16,19) -> (26,16,20)
+    BP->>BR: TextMessage in Queue tictactoe.requests
+    BR->>SP: receive(message)
+    Note over SP: clock.receive: (26,16,18) -> (27,16,20)
+    SP->>SK: invoke(call "reset")
+    SK->>G: reset()
+    Note over G: newRound(), RUNNING, fireState()
+    G->>LC: onStateChanged: Snapshot Z' (27,16,20)
+    G->>LS: onStateChanged(state)
+    LS->>SP: send(topic, "onStateChanged", state)
+    Note over SP: tickForSend: (27,16,20) -> (28,16,20)
+    SP->>BR: Topic tictactoe.state
+    par
+        BR->>AP: receive: (26,19,18) -> (28,20,20)
+        AP->>AL: "neue Runde"
+    and
+        BR->>BP: receive: (26,16,20) -> (28,16,21)
+        BP->>BL: "neue Runde"
+    end
+
+    Note over BR: nach 5 s
+    BR->>SP: Alices makeMove (Alice-7) kommt an
+    Note over SP: clock.receive: (28,16,20) -> (29,19,20)
+    SP->>SK: invoke(call "makeMove", stamp (26,19,18))
+    SK->>LC: makeMove(move, stamp)
+    rect rgb(255,236,200)
+        Note over LC: synchronized(game)<br/>Z' (27,16,20) <= (26,19,18)? nein -> nebenläufig (||)<br/>jüngster Snapshot <= Stempel: Z (25,16,18)<br/>"[Zurückspulen] ...", Z' verwerfen
+        LC->>G: restore(Z.state)
+        LC->>G: makeMove(move)
+        Note over G: auf Stand Z: 0 2 -> drei X -> WON, fireState()
+    end
+    G->>LC: onStateChanged: Snapshot (29,19,20)
+    G->>LS: onStateChanged(state)
+    LS->>SP: send(topic, "onStateChanged", state)
+    Note over SP: tickForSend: (29,19,20) -> (30,19,20)
+    SP->>BR: Topic tictactoe.state
+    par
+        BR->>AP: receive: (28,20,20) -> (30,21,20)
+        AP->>AL: "Gewinner: Alice (X)"
+    and
+        BR->>BP: receive: (28,16,21) -> (30,19,22)
+        BP->>BL: "Gewinner: Alice (X)"
+    end
 ```
 Alices Zug und Bobs Neustart stehen in keinem kausalen Zusammenhang: Alices Stempel hat den größeren Alice-Eintrag (19 > 16),
 der Neustart den größeren Server- und Bob-Eintrag (27 > 26, 20 > 18). Ohne Zurückspulen hätte der Server Alices Zug in der
@@ -241,3 +342,8 @@ dann "Gewinner: Alice". Für den Lauf ohne Verzögerung dasselbe ohne `lag`, Bob
 
 Bewusst nicht umgesetzt: die Schutzmaßnahmen gegen gefälschte Client-Uhren aus "Vector clocks in Simple Game"
 (laut Hinweis des Profs nur für das theoretische Verständnis).
+
+
+
+cd C:\Users\Al_Su\apache-activemq-5.15.12\bin
+activemq.bat start
